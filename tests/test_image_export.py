@@ -1,9 +1,10 @@
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,54 @@ class ImageExportTests(unittest.TestCase):
         self.assertEqual(variant, "original")
         self.assertNotIn("_high", name)
         self.assertTrue(payload.startswith(b"\xff\xd8\xff"))
+
+    def test_detect_image_keys_fast_keeps_derived_xor_key(self):
+        md = Mock()
+        md._derive_cfg_key.return_value = ("aes-key", 0xD8)
+        self.assertEqual(
+            self.core._detect_image_keys_fast(md),
+            ("aes-key", 0xD8),
+        )
+        md._collect_templates.assert_not_called()
+
+    def test_ensure_cfg_dword_uses_validated_kvcomm_candidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            appdata = Path(td)
+            kvcomm = appdata / "Tencent" / "xwechat" / "net" / "kvcomm"
+            kvcomm.mkdir(parents=True)
+            (kvcomm / "key_123456789_1_12345_3600_input.statistic").write_text(
+                "", encoding="utf-8"
+            )
+            db = SimpleNamespace(
+                cfg_dword=None,
+                db_dir=None,
+                account_dir=None,
+                wxid="wxid_test",
+                master_key=None,
+                extract_master_key=lambda: None,
+            )
+
+            class FakeMediaDownloader:
+                def __init__(self):
+                    self._cfg_dword = None
+                    self.seen = None
+
+                def derive_image_keys(self, code, wxid):
+                    self.seen = (code, wxid)
+                    return ("aes-key", code & 0xFF)
+
+                def _validate_key(self, aes_key):
+                    return aes_key == "aes-key"
+
+            md = FakeMediaDownloader()
+            with patch.dict(os.environ, {"APPDATA": str(appdata)}):
+                cfg_dword, error = self.core._ensure_cfg_dword(db, md)
+
+        self.assertIsNone(error)
+        self.assertEqual(cfg_dword, 123456789)
+        self.assertEqual(db.cfg_dword, 123456789)
+        self.assertEqual(md._cfg_dword, 123456789)
+        self.assertEqual(md.seen, (123456789, "wxid_test"))
 
 
 if __name__ == "__main__":
