@@ -1102,38 +1102,160 @@ def _markdown_href(rel_path: str) -> str:
 
 
 
-def _ensure_cfg_dword(db: WeChatDB):
+def _kvcomm_cfg_dword_candidates(db) -> list[int]:
+    """从微信 kvcomm 统计文件名读取 cfgDword 候选（纯本地只读）。
+
+    新版微信（实测 4.2.1.x）的 cfg 对象指针链会随版本变化，单靠进程内存锚点
+    可能提取失败；微信仍会在 %APPDATA%/Tencent/xwechat/net*/kvcomm 下写入
+    key_<cfgDword>_*.statistic 文件名，可作为无需扫描内存的离线候选。
+    """
+    dirs = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        base = Path(appdata) / "Tencent" / "xwechat"
+        if base.is_dir():
+            try:
+                for entry in base.iterdir():
+                    if not entry.is_dir():
+                        continue
+                    for rel in (
+                        "kvcomm",
+                        os.path.join("net", "kvcomm"),
+                        os.path.join("ilink", "kvcomm"),
+                    ):
+                        path = entry / rel
+                        if path.is_dir():
+                            dirs.append(path)
+            except OSError:
+                pass
+            direct = base / "kvcomm"
+            if direct.is_dir():
+                dirs.append(direct)
+    for anchor in (
+        getattr(db, "db_dir", None),
+        getattr(db, "account_dir", None),
+    ):
+        if not anchor:
+            continue
+        parent = Path(anchor).resolve().parent
+        for rel in (
+            "kvcomm",
+            os.path.join("net", "kvcomm"),
+            os.path.join("ilink", "kvcomm"),
+        ):
+            path = parent / rel
+            if path.is_dir():
+                dirs.append(path)
+
+    entries = []
+    seen = set()
+    for directory in dict.fromkeys(dirs):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not (name.startswith("key_") and name.endswith(".statistic")):
+                continue
+            code_text = name[len("key_"):].split("_", 1)[0]
+            if not code_text.isdigit():
+                continue
+            code = int(code_text)
+            if code <= 0 or code in seen:
+                continue
+            seen.add(code)
+            try:
+                mtime = os.path.getmtime(directory / name)
+            except OSError:
+                mtime = 0
+            entries.append((mtime, code))
+    entries.sort(reverse=True)
+    return [code for _, code in entries]
+
+
+def _cfg_dword_from_kvcomm(db, md) -> int | None:
+    wxid = getattr(db, "wxid", "") or ""
+    for code in _kvcomm_cfg_dword_candidates(db):
+        try:
+            aes_key, _xor_key = md.derive_image_keys(code, wxid)
+            if not md._validate_key(aes_key):
+                continue
+        except Exception:
+            continue
+        try:
+            db.cfg_dword = code
+        except Exception:
+            pass
+        try:
+            md._cfg_dword = code
+        except Exception:
+            pass
+        return code
+    return None
+
+
+def _ensure_cfg_dword(db: WeChatDB, md: MediaDownloader | None = None):
     """keys.json 命中时上游不会再提取 cfgDword；媒体导出时主动补取一次。"""
     current = getattr(db, "cfg_dword", None)
     if current:
         return current, None
+
+    error = None
     try:
         auto = db.extract_master_key()
     except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-    if not auto:
-        return None, "未能从当前微信进程提取 cfgDword"
-    master, cfg_dword, _wxid = auto
-    if master:
-        db.master_key = master
-    if cfg_dword:
-        db.cfg_dword = cfg_dword
-        return cfg_dword, None
-    return None, "提取结果中没有 cfgDword"
+        error = f"{type(exc).__name__}: {exc}"
+    else:
+        if auto:
+            master, cfg_dword, _wxid = auto
+            if master:
+                db.master_key = master
+            if cfg_dword:
+                db.cfg_dword = cfg_dword
+                return cfg_dword, None
+            error = "提取结果中没有 cfgDword"
+        else:
+            error = "未能从当前微信进程提取 cfgDword"
+
+    # 新版微信可能改变 weixin.dll 指针链锚点；优先尝试 kvcomm 文件名候选，
+    # 再让新版 MediaDownloader 自行定位并验证 cfgDword（两者都只读验证）。
+    if md is not None:
+        code = _cfg_dword_from_kvcomm(db, md)
+        if code:
+            return code, None
+        derive = getattr(md, "_derive_cfg_key", None)
+        if callable(derive):
+            try:
+                derived = derive()
+            except Exception:
+                derived = None
+            cfg = getattr(md, "_cfg_dword", None) or getattr(db, "cfg_dword", None)
+            if derived and cfg:
+                try:
+                    db.cfg_dword = cfg
+                except Exception:
+                    pass
+                return cfg, None
+    return None, error or "未能从当前微信进程提取 cfgDword"
 
 
 def _detect_image_keys_fast(md: MediaDownloader):
     """尽量快速获取图片 AES/XOR 密钥，不进入上游 120 秒监控等待。"""
     try:
+        derived = md._derive_cfg_key()
+        if derived:
+            return derived[0], derived[1]
+
         templates = md._collect_templates()
         xor_key = md._get_xor_key(templates)
         if xor_key is None:
-            dat = md._dbg_last_dat()
+            dat = None
+            dbg = getattr(md, "_dbg_last_dat", None)
+            if callable(dbg):
+                dat = dbg()
+            if not dat and templates:
+                dat = templates[0]
             xor_key = md._derive_xor_key(dat) if dat else 0x88
-
-        derived = md._derive_cfg_key()
-        if derived:
-            return derived[0], xor_key
 
         aes_key = None
         image_key = getattr(md, "_image_key", None)
@@ -2683,7 +2805,7 @@ def _export_chat_impl(
                 log("复用已探测的图片解密配置。")
             else:
                 log("正在准备图片解密配置…")
-                cfg_dword, cfg_error = _ensure_cfg_dword(db)
+                cfg_dword, cfg_error = _ensure_cfg_dword(db, md)
                 cache["cfg_probe"] = (cfg_dword, cfg_error)
             if cfg_dword:
                 try:
